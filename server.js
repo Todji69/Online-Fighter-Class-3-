@@ -1,11 +1,16 @@
 const http = require('http');
 const { randomInt } = require('crypto');
+
 const PORT = process.env.PORT || 10000;
+const SHEETS_URL = process.env.FC3_SHEETS_URL || '';
+const SHEETS_SECRET = process.env.FC3_SHEETS_SECRET || '';
 const rooms = new Map();
 const processedMatches = new Set();
 const regions = [
-  { id: 'europe', name: 'Европа' }, { id: 'america', name: 'Америка' },
-  { id: 'asia', name: 'Азия' }, { id: 'international', name: 'Международный' },
+  { id: 'europe', name: 'Европа' },
+  { id: 'america', name: 'Америка' },
+  { id: 'asia', name: 'Азия' },
+  { id: 'international', name: 'Международный' },
   { id: 'tournament', name: 'Турнирный' }
 ];
 
@@ -18,110 +23,87 @@ function send(res, status, data) {
   });
   res.end(JSON.stringify(data));
 }
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let raw = '';
-    req.on('data', c => {
-      raw += c;
-      if (raw.length > 1e6) reject(new Error('Body too large'));
+    req.on('data', chunk => {
+      raw += chunk;
+      if (raw.length > 1e6) {
+        reject(new Error('Body too large'));
+        req.destroy();
+      }
     });
     req.on('end', () => {
       if (!raw) return resolve(null);
-      try { resolve(JSON.parse(raw)); } catch (e) { reject(e); }
+      try { resolve(JSON.parse(raw)); }
+      catch (error) { reject(error); }
     });
     req.on('error', reject);
   });
 }
-function cleanNick(value) {
-  return String(value || '').trim().replace(/\s+/g, ' ').slice(0, 24);
+
+function playerId(nickname) {
+  return String(nickname || '').trim().toLowerCase();
 }
-function playerId(nick) {
-  return cleanNick(nick).toLocaleLowerCase('ru-RU');
-}
-async function sheetsRequest(method, payload) {
-  const endpoint = process.env.FC3_SHEETS_URL;
-  const secret = process.env.FC3_SHEETS_SECRET;
-  if (!endpoint || !secret) throw new Error('Не настроено подключение Google Таблицы на сервере.');
-  const response = await fetch(endpoint, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: payload ? JSON.stringify({ ...payload, secret }) : undefined,
-    redirect: 'follow'
-  });
+
+async function sheetsRequest(method, data) {
+  if (!SHEETS_URL || !SHEETS_SECRET) {
+    const error = new Error('Не настроено подключение Google Таблицы на сервере.');
+    error.status = 503;
+    throw error;
+  }
+  const options = { method, redirect: 'follow' };
+  if (method !== 'GET') {
+    options.headers = { 'Content-Type': 'text/plain;charset=utf-8' };
+    options.body = JSON.stringify({ ...data, secret: SHEETS_SECRET });
+  }
+  const response = await fetch(SHEETS_URL, options);
   const text = await response.text();
-  let data;
-  try { data = JSON.parse(text); } catch { throw new Error('Google Таблица вернула некорректный ответ.'); }
-  if (!response.ok || data.success === false) throw new Error(data.error || `Google Таблица: HTTP ${response.status}`);
-  return data;
+  let result;
+  try { result = JSON.parse(text); }
+  catch { throw new Error('Google Apps Script вернул не JSON. Проверьте URL и публикацию Web App.'); }
+  if (!response.ok) throw new Error(`Google Apps Script: HTTP ${response.status}`);
+  if (result.success === false) throw new Error(result.error || 'Ошибка Google Таблицы');
+  return result;
 }
-async function registerSheetPlayer(nick) {
+
+async function registerPlayer(nickname) {
+  const nick = String(nickname || '').trim().slice(0, 32);
+  if (!nick) throw new Error('Не указан ник игрока');
   return sheetsRequest('POST', { action: 'register', id: playerId(nick), nickname: nick });
-}
-async function getLeaderboard() {
-  const data = await sheetsRequest('GET');
-  const players = Array.isArray(data.players) ? data.players : [];
-  return players.map(p => ({
-    nick: cleanNick(p.nickname || p.nick || 'Игрок'),
-    elo: Number(p.elo) || 1200,
-    wins: Number(p.wins) || 0,
-    losses: Number(p.losses) || 0
-  })).sort((a, b) => b.elo - a.elo || a.nick.localeCompare(b.nick, 'ru'));
 }
 
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(res, 204, {});
   const url = new URL(req.url, 'http://localhost');
+
   try {
-    if (url.pathname === '/health' && req.method === 'GET')
+    if (url.pathname === '/health') {
       return send(res, 200, { ok: true, service: 'Fight Class 3 online', regions });
-
-    if (url.pathname === '/api/leaderboard' && req.method === 'GET') {
-      const players = await getLeaderboard();
-      return send(res, 200, { players });
     }
 
-    if (url.pathname === '/api/rating/result' && req.method === 'POST') {
-      const body = await readBody(req);
-      const roomId = String(body && body.roomId || '');
-      const room = rooms.get(roomId);
-      if (!room || room.status !== 'playing' || !room.guest)
-        return send(res, 400, { error: 'Матч не найден или ещё не начался.' });
-      if (processedMatches.has(roomId))
-        return send(res, 200, { ok: true, duplicate: true, players: await getLeaderboard() });
-
-      const hostNick = cleanNick(room.hostNick);
-      const guestNick = cleanNick(room.guest.nick);
-      const p1Nick = cleanNick(body && body.p1Nick);
-      const p2Nick = cleanNick(body && body.p2Nick);
-      const same = (a, b) => playerId(a) === playerId(b);
-      const validPair = (same(p1Nick, hostNick) && same(p2Nick, guestNick)) ||
-                        (same(p1Nick, guestNick) && same(p2Nick, hostNick));
-      if (!hostNick || !guestNick || same(hostNick, guestNick) || !validPair)
-        return send(res, 403, { error: 'Имена игроков не совпадают с участниками лобби.' });
-
-      const winnerNick = body.p1Won ? p1Nick : p2Nick;
-      const loserNick = body.p1Won ? p2Nick : p1Nick;
-      await registerSheetPlayer(hostNick);
-      await registerSheetPlayer(guestNick);
-      const result = await sheetsRequest('POST', {
-        action: 'match', winnerId: playerId(winnerNick), loserId: playerId(loserNick)
-      });
-      processedMatches.add(roomId);
-      return send(res, 200, { ok: true, eloChange: result.eloChange, players: await getLeaderboard() });
-    }
-
-    if (url.pathname === '/api/servers' && req.method === 'GET')
-      return send(res, 200, regions.map(r => ({ ...r,
-        waiting: [...rooms.values()].filter(x => x.status === 'waiting').length,
+    if (url.pathname === '/api/servers') {
+      return send(res, 200, regions.map(region => ({
+        ...region,
+        waiting: [...rooms.values()].filter(room => room.status === 'waiting').length,
         rooms: rooms.size
       })));
+    }
+
+    if (url.pathname === '/api/leaderboard' && req.method === 'GET') {
+      const result = await sheetsRequest('GET');
+      return send(res, 200, { players: Array.isArray(result.players) ? result.players : [] });
+    }
 
     if (url.pathname === '/api/rooms' && req.method === 'GET') {
       const out = {};
-      for (const [id, r] of rooms)
-        if (Date.now() - r.createdAt < 20 * 60 * 1000 && r.status === 'waiting') out[id] = r;
+      for (const [id, room] of rooms) {
+        if (Date.now() - room.createdAt < 20 * 60 * 1000 && room.status === 'waiting') out[id] = room;
+      }
       return send(res, 200, out);
     }
+
     if (url.pathname === '/api/rooms' && req.method === 'POST') {
       const body = await readBody(req);
       if (!body || !body.offer) return send(res, 400, { error: 'Не получено предложение WebRTC' });
@@ -131,29 +113,73 @@ const server = http.createServer(async (req, res) => {
       return send(res, 201, { name: id });
     }
 
-    const m = url.pathname.match(/^\/api\/rooms\/([0-9]{6})(?:\/(answer|guest|status))?$/);
-    if (!m) return send(res, 404, { error: 'Not found' });
-    const [, id, part] = m;
+    if (url.pathname === '/api/rating/result' && req.method === 'POST') {
+      const body = await readBody(req);
+      if (!body || !body.roomId || !body.p1Nick || !body.p2Nick || typeof body.p1Won !== 'boolean') {
+        return send(res, 400, { error: 'Некорректные данные матча' });
+      }
+      const room = rooms.get(String(body.roomId));
+      if (!room) return send(res, 404, { error: 'Комната не найдена или устарела' });
+      const p1 = String(body.p1Nick).trim();
+      const p2 = String(body.p2Nick).trim();
+      const hostNick = String(room.hostNick || room.nick || '').trim();
+      const guestNick = String(room.guest && room.guest.nick || '').trim();
+      if (!hostNick || !guestNick || playerId(p1) !== playerId(hostNick) || playerId(p2) !== playerId(guestNick)) {
+        return send(res, 403, { error: 'Игроки матча не совпадают с участниками комнаты' });
+      }
+      const matchKey = `${body.roomId}:${playerId(p1)}:${playerId(p2)}`;
+      if (processedMatches.has(matchKey)) return send(res, 200, { success: true, alreadyProcessed: true });
+
+      await registerPlayer(p1);
+      await registerPlayer(p2);
+      const winnerId = playerId(body.p1Won ? p1 : p2);
+      const loserId = playerId(body.p1Won ? p2 : p1);
+      const result = await sheetsRequest('POST', { action: 'match', winnerId, loserId });
+      processedMatches.add(matchKey);
+      return send(res, 200, { success: true, eloChange: result.eloChange });
+    }
+
+    const match = url.pathname.match(/^\/api\/rooms\/([0-9]{6})(?:\/(answer|guest|status))?$/);
+    if (!match) return send(res, 404, { error: 'Not found' });
+    const [, id, part] = match;
     const room = rooms.get(id);
     if (!room) return send(res, 404, { error: 'Комната не найдена или устарела' });
+
     if (!part && req.method === 'GET') return send(res, 200, room);
-    if (!part && req.method === 'DELETE') { rooms.delete(id); return send(res, 200, { ok: true }); }
+    if (!part && req.method === 'DELETE') {
+      rooms.delete(id);
+      for (const key of processedMatches) if (key.startsWith(`${id}:`)) processedMatches.delete(key);
+      return send(res, 200, { ok: true });
+    }
     if (part === 'answer' && req.method === 'GET') return send(res, 200, room.answer || null);
-    if (part === 'answer' && req.method === 'PUT') { room.answer = await readBody(req); return send(res, 200, { ok: true }); }
-    if (part === 'guest' && req.method === 'PUT') { room.guest = await readBody(req); room.status = 'playing'; return send(res, 200, { ok: true }); }
-    if (part === 'status' && req.method === 'PUT') { room.status = await readBody(req); return send(res, 200, { ok: true }); }
+    if (part === 'answer' && req.method === 'PUT') {
+      room.answer = await readBody(req);
+      return send(res, 200, { ok: true });
+    }
+    if (part === 'guest' && req.method === 'PUT') {
+      room.guest = await readBody(req);
+      room.status = 'playing';
+      return send(res, 200, { ok: true });
+    }
+    if (part === 'status' && req.method === 'PUT') {
+      room.status = await readBody(req);
+      return send(res, 200, { ok: true });
+    }
     return send(res, 405, { error: 'Method not allowed' });
   } catch (error) {
-    console.error(error);
-    return send(res, 500, { error: error.message || 'Внутренняя ошибка сервера' });
+    console.error('Request error:', error);
+    return send(res, error.status || 500, { error: error.message || 'Внутренняя ошибка сервера' });
   }
 });
 
 setInterval(() => {
   const cutoff = Date.now() - 30 * 60 * 1000;
-  for (const [id, r] of rooms) if (Number(r.createdAt || 0) < cutoff) {
-    rooms.delete(id);
-    processedMatches.delete(id);
+  for (const [id, room] of rooms) {
+    if (Number(room.createdAt || 0) < cutoff) {
+      rooms.delete(id);
+      for (const key of processedMatches) if (key.startsWith(`${id}:`)) processedMatches.delete(key);
+    }
   }
 }, 60000).unref();
+
 server.listen(PORT, '0.0.0.0', () => console.log(`Fight Class 3 server listening on ${PORT}`));

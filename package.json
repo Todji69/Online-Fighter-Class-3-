@@ -1,7 +1,14 @@
 {
-  "name": "fight-class-3-online-server",
-  "version": "1.1.0",
+  "name": "fight-class-3-online",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fight Class 3 online server with Google Sheets global leaderboard",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }
+
